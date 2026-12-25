@@ -7,7 +7,15 @@ use core::ops::Range;
 /// Soft byte budgets. A single chunk and its index entries may exceed them.
 #[derive(Clone, Copy, Debug)]
 pub struct IoLimits {
+    /// Target maximum size in bytes of an index window or payload batch.
+    /// Defaults to 64 KiB.
     pub max: u64,
+    /// How far a request may extend in one merge step, in bytes (default 512).
+    ///
+    /// For payloads this includes the next selected chunk as well as any
+    /// intervening bytes. Even adjacent chunks can therefore require separate
+    /// requests. For index windows the planner compares slot start positions.
+    /// Larger values can reduce requests but fetch more unselected data.
     pub merge: u64,
 }
 

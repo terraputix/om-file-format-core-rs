@@ -151,6 +151,27 @@ fn exact_spans_and_partial_output() {
 }
 
 #[test]
+fn payload_merge_budget_includes_the_next_chunk() {
+    // The second chunk costs three additional bytes even without a gap.
+    let index = slots(&[3, 5, 8]);
+    for (max, merge, expected) in [
+        (5, 2, vec![(3, 5), (5, 8)]),
+        (5, 3, vec![(3, 8)]),
+        (4, 3, vec![(3, 5), (5, 8)]),
+    ] {
+        let plan = plan([1, 2], [0..1, 0..2], 128, IoLimits { max, merge });
+        let mut actual = Vec::new();
+        for read in plan.index_reads() {
+            for batch in read.batches(&index).unwrap() {
+                let bytes = batch.unwrap().bytes();
+                actual.push((bytes.start, bytes.end));
+            }
+        }
+        assert_eq!(actual, expected);
+    }
+}
+
+#[test]
 fn gaps_are_consumed_without_writing_outside_the_selection() {
     let plan = plan([2, 3], [0..2, 1..2], 128, IoLimits::default());
     let read = plan.index_reads().next().unwrap();
