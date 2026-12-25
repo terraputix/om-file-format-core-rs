@@ -56,6 +56,27 @@ pub(super) fn parse_bitmap<T: Word>(input: &[u8], b: u8, count: usize) -> Result
     })
 }
 
+/// Visit exception positions in wire order. Short final blocks have no
+/// set bits beyond their value count, as checked by the parser on decode.
+#[inline]
+pub(super) fn for_each_mark(bitmap: &[u8], mut visit: impl FnMut(usize)) {
+    let (words, tail) = bitmap.as_chunks::<8>();
+    let mut scan = |base: usize, mut mask: u64| {
+        while mask != 0 {
+            visit(base + mask.trailing_zeros() as usize);
+            mask &= mask - 1;
+        }
+    };
+    for (i, &word) in words.iter().enumerate() {
+        scan(i * 64, u64::from_le_bytes(word));
+    }
+    if !tail.is_empty() {
+        let mut word = [0; 8];
+        word[..tail.len()].copy_from_slice(tail);
+        scan(words.len() * 64, u64::from_le_bytes(word));
+    }
+}
+
 // Count whole bitmap words first. Native-width software popcount avoids
 // widening each byte separately on targets without a popcount instruction.
 #[inline]

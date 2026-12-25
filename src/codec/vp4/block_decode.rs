@@ -3,7 +3,7 @@
 //!
 //! Specializations depend on wire shape, type and transform. Other blocks
 //! use the shared bounded parser and selected reconstruction kernel.
-use super::bitmap::{parse_bitmap, BitmapBlock};
+use super::bitmap::{for_each_mark, parse_bitmap, BitmapBlock};
 use super::vbyte::{parse_vbyte, VbyteBlock};
 use super::*;
 
@@ -121,16 +121,11 @@ impl BitmapBlock<'_> {
         }
         unpack(low, b, layout, output)?;
         let mut j = 0;
-        for (byte_index, &byte) in bitmap.iter().enumerate() {
-            let mut marked = byte;
-            while marked != 0 {
-                let i = byte_index * 8 + marked.trailing_zeros() as usize;
-                let value = &mut output[i];
-                *value = T::from_u64(value.to_u64() | (high[j].to_u64() << b));
-                j += 1;
-                marked &= marked - 1;
-            }
-        }
+        for_each_mark(bitmap, |i| {
+            let value = &mut output[i];
+            *value = T::from_u64(value.to_u64() | (high[j].to_u64() << b));
+            j += 1;
+        });
         Ok(len)
     }
 }
@@ -342,17 +337,12 @@ fn expand_runs<T: Word>(
     combine: impl Fn(u32, u32) -> u32,
 ) -> u32 {
     let mut start = 0;
-    for (i, &bits) in bitmap.as_chunks::<8>().0.iter().enumerate() {
-        let mut mask = u64::from_le_bytes(bits);
-        while mask != 0 {
-            let position = i * 64 + mask.trailing_zeros() as usize;
-            fill_run(output, start, position, T::from_u64(value.into()));
-            // parse_bitmap counts the set bits to size the high stream.
-            value = combine(value, values.next().expect("one high per set bit"));
-            start = position;
-            mask &= mask - 1;
-        }
-    }
+    for_each_mark(bitmap, |position| {
+        fill_run(output, start, position, T::from_u64(value.into()));
+        // parse_bitmap counts the set bits to size the high stream.
+        value = combine(value, values.next().expect("one high per set bit"));
+        start = position;
+    });
     fill_short_run(&mut output[start..], T::from_u64(value.into()));
     value
 }

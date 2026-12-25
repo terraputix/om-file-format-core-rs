@@ -241,3 +241,18 @@ fn split_u32_matches_math_with_unaligned_inputs_and_scratch_canaries() {
         }
     }
 }
+
+#[test]
+fn bitmap_positions_preserve_wire_order_across_words_and_tails() {
+    for len in 0..=16 {
+        for seed in 0..=255u8 {
+            let bitmap: Vec<u8> = (0..len).map(|i| seed.rotate_left(i as u32)).collect();
+            let expected: Vec<_> = (0..len * 8)
+                .filter(|&bit| bitmap[bit / 8] & (1 << (bit % 8)) != 0)
+                .collect();
+            let mut actual = Vec::new();
+            super::bitmap::for_each_mark(&bitmap, |i| actual.push(i));
+            assert_eq!(actual, expected);
+        }
+    }
+}
