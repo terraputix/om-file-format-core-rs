@@ -431,3 +431,104 @@ impl crate::codec::backend::Avx512Vbmi2 {
         unsafe { kernel(values, b, low, high, bitmap) }
     }
 }
+
+impl crate::codec::backend::Avx512Bw {
+    pub(super) fn bitmap_zigzag_u32<T: Word>(
+        self,
+        _popcnt: crate::codec::backend::Popcnt,
+        input: &[u8],
+        output: &mut [T],
+        previous: u64,
+    ) -> super::FusedResult {
+        if T::BITS != 32 || output.len() != 128 || !matches!(input, [0x80..=0x9f, 1..=4, ..]) {
+            return None;
+        }
+        let width = input[0] & 63;
+        let block = super::bitmap::parse_bitmap::<T>(input, width, 128).ok()?;
+        if width != 0 {
+            crate::codec::packing::unpack_sse2(
+                block.low,
+                width,
+                super::Layout::Vertical128,
+                output,
+            )
+            .ok()?;
+        }
+        // SAFETY: the receiver proves AVX-512F and the stream checked POPCNT.
+        let carry = unsafe { expand32(&block, &input[18..], output, previous, width) }?;
+        Some(Ok((block.consumed, carry)))
+    }
+}
+
+#[target_feature(enable = "avx512f,popcnt")]
+fn expand32<T: Word>(
+    block: &super::bitmap::BitmapBlock,
+    wire: &[u8],
+    output: &mut [T],
+    previous: u64,
+    width: u8,
+) -> Option<u64> {
+    assert_eq!(T::BITS, 32);
+    let e = usize::from(block.e);
+    // At most 128 four-bit fields. Allow a 16-byte load even after
+    // all exceptions have been consumed. Unmarked lanes ignore padding.
+    let mut pad;
+    let bytes = if let Some(b) = wire.get(..block.upper.len() + 16) {
+        b
+    } else {
+        pad = [0u8; 80];
+        pad[..block.upper.len()].copy_from_slice(block.upper);
+        &pad
+    };
+    let mut carry = _mm512_set1_epi32(previous as i32);
+    let shifts = _mm512_mullo_epi32(
+        _mm512_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7, 0, 1, 2, 3, 4, 5, 6, 7),
+        _mm512_set1_epi32(e as i32),
+    );
+    let mask = _mm512_set1_epi32((1 << e) - 1);
+    let mut bit = 0;
+    let mut bad = 0;
+    for (row, group) in output
+        .as_chunks_mut::<16>()
+        .0
+        .iter_mut()
+        .zip(block.bitmap.as_chunks::<2>().0)
+    {
+        let marked = u16::from_le_bytes(*group);
+        // Two groups of eight fields each fit in one u32, even at e=4.
+        let bits = u128::from_le_bytes(bytes[bit / 8..][..16].try_into().unwrap()) >> (bit % 8);
+        let packed = _mm512_mask_set1_epi32(
+            _mm512_set1_epi32(bits as i32),
+            0xff00,
+            (bits >> (8 * e)) as i32,
+        );
+        bit += marked.count_ones() as usize * e;
+        let compact = _mm512_and_si512(_mm512_srlv_epi32(packed, shifts), mask);
+        let high = _mm512_maskz_expand_epi32(marked, compact);
+        bad |= marked & _mm512_cmpeq_epi32_mask(high, _mm512_setzero_si512());
+        let x = if width == 0 {
+            high
+        } else {
+            // SAFETY: the row contains sixteen initialized u32 words.
+            let low = unsafe { _mm512_loadu_si512(row.as_ptr().cast()) };
+            _mm512_or_si512(
+                low,
+                _mm512_sll_epi32(high, _mm_cvtsi32_si128(i32::from(width))),
+            )
+        };
+        let sign = _mm512_srai_epi32::<31>(_mm512_slli_epi32::<31>(x));
+        let mut sum = _mm512_xor_si512(sign, _mm512_srli_epi32::<1>(x));
+        // Mask off the wrapped lanes at each step of the inclusive scan.
+        sum = _mm512_add_epi32(sum, _mm512_maskz_alignr_epi32::<15>(0xfffe, sum, sum));
+        sum = _mm512_add_epi32(sum, _mm512_maskz_alignr_epi32::<14>(0xfffc, sum, sum));
+        sum = _mm512_add_epi32(sum, _mm512_maskz_alignr_epi32::<12>(0xfff0, sum, sum));
+        sum = _mm512_add_epi32(sum, _mm512_maskz_alignr_epi32::<8>(0xff00, sum, sum));
+        sum = _mm512_add_epi32(sum, carry);
+        carry = _mm512_permutexvar_epi32(_mm512_set1_epi32(15), sum);
+        // SAFETY: this exclusive row contains sixteen u32 words.
+        unsafe { _mm512_storeu_si512(row.as_mut_ptr().cast(), sum) };
+    }
+    // A marked zero must be replayed by the ordinary decoder so it
+    // reports the same error and leaves the same partial output.
+    (bad == 0).then_some(_mm_cvtsi128_si32(_mm512_castsi512_si128(carry)) as u32 as u64)
+}

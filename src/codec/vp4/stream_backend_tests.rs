@@ -460,3 +460,51 @@ fn check_split<T: Word + core::fmt::Debug>() {
         }
     }
 }
+
+#[test]
+fn zigzag_u32_bitmap_matches_unfused_on_exact_and_invalid_inputs() {
+    for e in 1..=4 {
+        for width in 0..=32 - e {
+            for mask in [0x01u8, 0x55, 0xe7, 0xff] {
+                let mut wire = vec![0, 0x80 | width, e];
+                wire.extend((0..16).map(|i| mask.rotate_left(i)));
+                // Leave an uneven group and force non-byte-aligned upper reads.
+                wire[4] ^= 1;
+                let k = wire[3..].iter().map(|b| b.count_ones() as usize).sum();
+                let end = wire.len() + bytes(k, e);
+                wire.resize(end, 0xff);
+                // Vary the compact fields without introducing marked zeros.
+                for field in (1..k).step_by(3) {
+                    if e > 1 {
+                        let bit = field * usize::from(e);
+                        wire[19 + bit / 8] &= !(1 << (bit % 8));
+                    }
+                }
+                wire.resize(end + bytes(128, width), 0x35);
+                let check = |input: &[u8]| {
+                    let mut expected = [0xdead_beef; 129];
+                    let mut actual = expected;
+                    let reference = decode_stream_using::<u32, ZIGZAG, false>(
+                        input,
+                        Layout::Vertical128,
+                        &mut expected,
+                        packing::unpack_portable::<u32>,
+                        reconstruct_scalar::<u32, ZIGZAG>,
+                        None::<FusedDecoder<u32>>,
+                    );
+                    let result = decode(input, Layout::Vertical128, Transform::Zigzag, &mut actual);
+                    assert_eq!(result, reference);
+                    assert_eq!(actual, expected);
+                };
+                check(&wire);
+                check(&wire[..wire.len() - 1]);
+                for i in [19, (19 + end) / 2, end - 1] {
+                    let saved = wire[i];
+                    wire[i] = 0;
+                    check(&wire);
+                    wire[i] = saved;
+                }
+            }
+        }
+    }
+}

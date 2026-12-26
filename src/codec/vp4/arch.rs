@@ -203,6 +203,22 @@ pub(super) fn decode_stream<T: Word, const TRANSFORM: u8>(
                 return _avx2.decode_zigzag(popcnt, input, output);
             }
         }
+        #[cfg(all(target_arch = "x86_64", not(feature = "force-scalar")))]
+        if TRANSFORM == ZIGZAG && T::BITS == 32 && layout == Layout::Vertical128 {
+            use crate::codec::backend::{Avx512Bw, Popcnt};
+            if let (Some(cpu), Some(popcnt)) = (Avx512Bw::detect(), Popcnt::detect()) {
+                return decode_stream_using::<T, TRANSFORM, true>(
+                    input,
+                    layout,
+                    output,
+                    unpack,
+                    reconstruct,
+                    Some(move |wire: &[u8], dest: &mut [T], carry| {
+                        cpu.bitmap_zigzag_u32(popcnt, wire, dest, carry)
+                    }),
+                );
+            }
+        }
         decode_stream_using::<T, TRANSFORM, true>(
             input,
             layout,
