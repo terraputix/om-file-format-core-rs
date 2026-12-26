@@ -566,8 +566,17 @@ impl Splitter {
         bitmap: &mut [u8; 16],
     ) -> usize {
         #[cfg(all(target_arch = "x86_64", not(feature = "force-scalar")))]
-        if let (Self::Vbmi2(cpu), Ok(full)) = (self, values.try_into()) {
-            return cpu.split_full(full, b, low, high, bitmap);
+        if let Self::Vbmi2(cpu) = self {
+            if let Ok(full) = values.try_into() {
+                return cpu.split_full(full, b, low, high, bitmap);
+            }
+            // A 32x32 chunk ends with 127 residuals after the initial value.
+            // Zero padding cannot set a bitmap bit or contribute a high word.
+            if T::BITS == 16 && values.len() >= 64 {
+                let mut padded = [T::default(); 128];
+                padded[..values.len()].copy_from_slice(values);
+                return cpu.split_full(&padded, b, low, high, bitmap);
+            }
         }
         // A constant zero base lets LLVM discard unused low words.
         if T::BITS == 16 && b == 0 {

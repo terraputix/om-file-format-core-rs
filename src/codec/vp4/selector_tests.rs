@@ -241,3 +241,23 @@ fn split_u32_matches_math_with_unaligned_inputs_and_scratch_canaries() {
         }
     }
 }
+
+#[test]
+fn u16_tail_split_matches_scalar_without_extra_exceptions() {
+    use super::arch::Splitter;
+
+    let selected = Splitter::select::<u16>();
+    let input: [u16; 129] = core::array::from_fn(|i| (i as u16).wrapping_mul(40503));
+    for len in 1..128 {
+        for width in 0..16 {
+            let split = |splitter: Splitter| {
+                let mut low = [0; 128];
+                let mut high = [0xbeef; 128];
+                let mut bitmap = [0xff; 16];
+                let k = splitter.split(&input[1..=len], width, &mut low, &mut high, &mut bitmap);
+                (k, low, high, bitmap)
+            };
+            assert_eq!(split(selected), split(Splitter::Standard));
+        }
+    }
+}
