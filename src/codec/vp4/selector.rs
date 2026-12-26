@@ -33,7 +33,7 @@ pub(super) fn select<T: Word>(values: &[T]) -> (Mode, u8) {
         if combined < 32 {
             return select_small::<T, 5>(values, bits(combined));
         }
-        if T::BITS == 16 && combined < 256 {
+        if combined < 256 {
             return select_small::<T, 8>(values, bits(combined));
         }
     }

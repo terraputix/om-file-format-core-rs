@@ -241,3 +241,18 @@ fn split_u32_matches_math_with_unaligned_inputs_and_scratch_canaries() {
         }
     }
 }
+
+#[test]
+fn u32_thresholds_match_costs_for_mixed_widths() {
+    // Exercise every maximum in the eight-bit path and both boundaries.
+    for max in 31..=256u32 {
+        let mut values = [0u32; 128];
+        for (i, v) in values.iter_mut().enumerate() {
+            *v = (i as u32 * 37) % max;
+        }
+        for i in [0, 63, 127] {
+            values[i] = max;
+            assert_eq!(select(&values), mathematical(&values));
+        }
+    }
+}
