@@ -1,6 +1,6 @@
 //! Map an OM array to its scratch representation and row conversions.
 //! Integer and FPX data cross the row boundary as uninterpreted bytes.
-use super::geometry::{Rows, Transfer, ROW_WIDTH};
+use super::geometry::Transfer;
 use crate::array::{Axes, Region};
 use crate::codec::{self, vp4::Transform};
 use crate::codec_adapter::Chunk;
@@ -92,10 +92,11 @@ impl Encoding {
     ) {
         // SAFETY: each pair uses the source and scratch types selected above.
         unsafe {
+            let region = transfer.region;
             match (self, transfer.deltas) {
-                (Self::Quantized16, Some(rows)) => {
+                (Self::Quantized16, true) => {
                     convert::<f32, i16, false>(transfer, src, dst, 1, |input, output| {
-                        rows.quantize(
+                        region.quantize(
                             input,
                             output,
                             |a, b| common::copy_float_to_int16_impl(a, b, scale, offset),
@@ -103,9 +104,9 @@ impl Encoding {
                         )
                     })
                 }
-                (Self::Quantized32, Some(rows)) => {
+                (Self::Quantized32, true) => {
                     convert::<f32, i32, false>(transfer, src, dst, 1, |input, output| {
-                        rows.quantize(
+                        region.quantize(
                             input,
                             output,
                             |a, b| common::copy_float_to_int32_impl(a, b, scale, offset),
@@ -170,22 +171,22 @@ impl Encoding {
             };
             let src = src.as_ptr();
             match (self, transfer.deltas) {
-                (Self::Quantized16, Some(rows)) => {
+                (Self::Quantized16, true) => {
                     convert::<i16, _, true>(transfer, src, dst, 1, |input, output| {
                         if scale == 1. && offset == 0. {
-                            rows.reconstruct(input, output, i16::wrapping_add, |a, b| {
+                            region.reconstruct(input, output, i16::wrapping_add, |a, b| {
                                 common::copy_int16_to_float_impl(a, b, 1., 0.)
                             })
                         } else {
-                            rows.reconstruct(input, output, i16::wrapping_add, |a, b| {
+                            region.reconstruct(input, output, i16::wrapping_add, |a, b| {
                                 common::scaled_int16(a, b, scale, offset)
                             })
                         }
                     })
                 }
-                (Self::Quantized32, Some(rows)) => {
+                (Self::Quantized32, true) => {
                     convert::<i32, _, true>(transfer, src, dst, 1, |input, output| {
-                        rows.reconstruct(input, output, i32::wrapping_add, |a, b| {
+                        region.reconstruct(input, output, i32::wrapping_add, |a, b| {
                             common::copy_int32_to_float_impl(a, b, scale, offset)
                         })
                     })
@@ -216,62 +217,6 @@ impl Encoding {
                 ),
             }
         }
-    }
-}
-
-impl Rows {
-    // Keep the predictor in the word domain, including the missing-value sentinel.
-    fn reconstruct<T: Copy + Default, D>(
-        self,
-        src: &[T],
-        dst: &mut [MaybeUninit<D>],
-        combine: impl Fn(T, T) -> T,
-        convert: impl Fn(&[T; ROW_WIDTH], &mut [MaybeUninit<D>; ROW_WIDTH]),
-    ) {
-        common::with_conversion_features(
-            #[inline(always)]
-            || {
-                let mut prior = [T::default(); ROW_WIDTH];
-                for (row, out) in src
-                    .as_chunks::<ROW_WIDTH>()
-                    .0
-                    .iter()
-                    .zip(dst[self.start..].chunks_mut(self.stride))
-                {
-                    for i in 0..ROW_WIDTH {
-                        prior[i] = combine(prior[i], row[i]);
-                    }
-                    convert(&prior, out.first_chunk_mut().unwrap());
-                }
-            },
-        );
-    }
-
-    fn quantize<T: Copy + Default>(
-        self,
-        src: &[f32],
-        dst: &mut [T],
-        convert: impl Fn(&[f32; ROW_WIDTH], &mut [T; ROW_WIDTH]),
-        sub: impl Fn(T, T) -> T,
-    ) {
-        common::with_conversion_features(
-            #[inline(always)]
-            || {
-                // A zero predictor leaves the first quantized row unchanged.
-                let mut previous = [T::default(); ROW_WIDTH];
-                for (row, deltas) in src[self.start..]
-                    .chunks(self.stride)
-                    .zip(dst.as_chunks_mut::<ROW_WIDTH>().0)
-                {
-                    let mut current = [T::default(); ROW_WIDTH];
-                    convert(row.first_chunk().unwrap(), &mut current);
-                    for i in 0..ROW_WIDTH {
-                        deltas[i] = sub(current[i], previous[i]);
-                    }
-                    previous = current;
-                }
-            },
-        );
     }
 }
 
@@ -306,7 +251,7 @@ unsafe fn convert<S, D, const DECODE: bool>(
     };
     // A predictor spans the entire chunk. Its kernel walks the strided cube
     // itself so it can carry the previous row across run boundaries.
-    if transfer.deltas.is_some() {
+    if transfer.deltas {
         return f(src, dst);
     }
     // Keep slicing in the strided loop even when LLVM inlines the CPU kernel.

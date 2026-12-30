@@ -1,6 +1,8 @@
 //! Checked element counts and row-major geometry for an array selection.
 #![forbid(unsafe_code)]
 
+mod fusion;
+
 use crate::OmError_t::{self as Error, *};
 
 #[derive(Clone, Copy)]
@@ -179,19 +181,10 @@ impl Axis {
     }
 }
 
-/// A complete strip of deltas can be transferred directly to or from the cube.
-#[derive(Clone, Copy)]
-pub(super) struct Rows {
-    pub start: usize,
-    pub stride: usize,
-}
-
-pub(super) const ROW_WIDTH: usize = 32;
-
 /// Scratch contains ordinary samples unless the conversion handles row deltas.
 pub(crate) struct Transfer<'a, A: Axes + ?Sized> {
     pub(super) region: &'a Region<'a, A>,
-    pub(super) deltas: Option<Rows>,
+    pub(super) deltas: bool,
 }
 
 /// Map selected runs of a clipped chunk to the caller's row-major cube.
@@ -275,26 +268,12 @@ impl<'a, A: Axes + ?Sized> Region<'a, A> {
     pub(super) fn values(&self) -> Transfer<'_, A> {
         Transfer {
             region: self,
-            deltas: None,
+            deltas: false,
         }
     }
 
-    fn transfer(&self, encoding: super::Encoding) -> Transfer<'_, A> {
-        use super::Encoding::{Quantized16, Quantized32};
-        let complete = matches!(encoding, Quantized16 | Quantized32)
-            && self.planes == 1
-            && self.rows > 1
-            && self.width == ROW_WIDTH
-            && self.columns == self.width
-            && self.chunk_start == 0
-            && self.elements == self.rows * self.width;
-        Transfer {
-            region: self,
-            deltas: complete.then_some(Rows {
-                start: self.cube_start,
-                stride: self.cube_width,
-            }),
-        }
+    fn contiguous(&self) -> bool {
+        self.columns == self.width && self.columns == self.cube_width
     }
 
     pub fn cube_len(&self) -> usize {
@@ -330,7 +309,7 @@ impl<'a, A: Axes + ?Sized> Region<'a, A> {
     // A single visit site keeps the row conversion inside the strided loop.
     #[inline(always)]
     pub(crate) fn for_each_run(&self, mut visit: impl FnMut(usize, usize, usize)) {
-        let contiguous = self.columns == self.width && self.columns == self.cube_width;
+        let contiguous = self.contiguous();
         let runs = if contiguous { 1 } else { self.rows };
         let length = if contiguous {
             self.columns * self.rows
@@ -361,8 +340,8 @@ impl<'a, A: Axes + ?Sized> Region<'a, A> {
         let scratch = scratch
             .get_mut(..self.elements * word)
             .ok_or(ERROR_INVALID_PARAMETER)?;
-        let transfer = self.transfer(encoding);
-        let filter = transfer.deltas.is_none();
+        let transfer = self.transfer::<false>(encoding);
+        let filter = !transfer.deltas;
         copy(transfer, scratch);
         let mut chunk = encoding.chunk(scratch)?;
         if filter {
@@ -397,8 +376,8 @@ impl<'a, A: Axes + ?Sized> Region<'a, A> {
             return Err(ERROR_DEFLATED_SIZE_MISMATCH);
         }
         if self.planes != 0 {
-            let transfer = self.transfer(encoding);
-            if transfer.deltas.is_some() {
+            let transfer = self.transfer::<true>(encoding);
+            if transfer.deltas {
                 copy(transfer, Some(scratch));
                 return Ok(consumed);
             }
