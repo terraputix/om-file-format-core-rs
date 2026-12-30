@@ -160,7 +160,7 @@ pub fn om_common_copy_float_to_int16_log10(src: &[f32], dst: &mut [i16], scale_f
 }
 
 #[inline(always)]
-fn copy_int16_to_float_impl(
+pub(crate) fn copy_int16_to_float_impl(
     src: &[i16],
     dst: &mut [impl Store<f32>],
     scale_factor: f32,
@@ -178,6 +178,16 @@ fn copy_int16_to_float_impl(
         }
         return;
     }
+    scaled_int16(src, dst, scale_factor, add_offset);
+}
+
+#[inline(always)]
+pub(crate) fn scaled_int16(
+    src: &[i16],
+    dst: &mut [impl Store<f32>],
+    scale_factor: f32,
+    add_offset: f32,
+) {
     for (s, d) in src.iter().zip(dst.iter_mut()) {
         let val = *s;
         d.store(if val == i16::MAX {
@@ -189,7 +199,7 @@ fn copy_int16_to_float_impl(
 }
 
 #[inline(always)]
-fn copy_int32_to_float_impl(
+pub(crate) fn copy_int32_to_float_impl(
     src: &[i32],
     dst: &mut [impl Store<f32>],
     scale_factor: f32,

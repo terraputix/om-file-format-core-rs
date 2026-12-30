@@ -157,6 +157,10 @@ impl Encoding {
         false
     }
 
+    pub(super) fn can_reconstruct(self) -> bool {
+        matches!(self, Self::Quantized16 | Self::Quantized32)
+    }
+
     /// # Safety
     /// Provide the initialized scratch rectangle and a disjoint writable
     /// cube, both aligned for their respective types.
@@ -172,6 +176,34 @@ impl Encoding {
     ) {
         // SAFETY: reverse the typed pairs, allowing uninitialized output.
         unsafe {
+            if let Some((start, stride)) = region.pending_rows {
+                macro_rules! restore {
+                    ($word:ty,$dest:ty,$combine:expr,$convert:expr) => {{
+                        let input = slice::from_raw_parts(src.cast::<$word>(), region.elements());
+                        let output = slice::from_raw_parts_mut(
+                            dst.cast::<MaybeUninit<$dest>>(),
+                            region.cube_len(),
+                        );
+                        reconstruct(input, &mut output[start..], stride, $combine, $convert);
+                    }};
+                }
+                return match self {
+                    Self::Quantized16 if scale == 1.0 && offset == 0.0 => {
+                        restore!(i16, f32, i16::wrapping_add, |a, b| {
+                            common::copy_int16_to_float_impl(a, b, 1., 0.)
+                        })
+                    }
+                    Self::Quantized16 => {
+                        restore!(i16, f32, i16::wrapping_add, |a, b| common::scaled_int16(
+                            a, b, scale, offset
+                        ))
+                    }
+                    Self::Quantized32 => restore!(i32, f32, i32::wrapping_add, |a, b| {
+                        common::copy_int32_to_float_impl(a, b, scale, offset)
+                    }),
+                    _ => unreachable!(),
+                };
+            }
             match self {
                 Self::Quantized16 => {
                     let kernel = conversion::om_common_copy_int16_to_float(scale, offset);
@@ -198,6 +230,28 @@ impl Encoding {
             }
         }
     }
+}
+
+// Keep the predictor in the word domain, including the missing-value sentinel.
+fn reconstruct<T: Copy + Default, D>(
+    src: &[T],
+    dst: &mut [MaybeUninit<D>],
+    stride: usize,
+    combine: impl Fn(T, T) -> T,
+    convert: impl Fn(&[T; 32], &mut [MaybeUninit<D>; 32]),
+) {
+    common::with_conversion_features(
+        #[inline(always)]
+        || {
+            let mut prior = [T::default(); 32];
+            for (row, out) in src.as_chunks::<32>().0.iter().zip(dst.chunks_mut(stride)) {
+                for i in 0..32 {
+                    prior[i] = combine(prior[i], row[i]);
+                }
+                convert(&prior, out.first_chunk_mut().unwrap());
+            }
+        },
+    );
 }
 
 fn delta_rows<T: Copy + Default>(

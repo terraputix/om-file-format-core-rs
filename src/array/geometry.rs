@@ -184,6 +184,8 @@ impl Axis {
 pub(crate) struct Region<'a, A: Axes + ?Sized> {
     axes: &'a A,
     plane_index: u64,
+    // Set only after validating a nonempty chunk and its encoded length.
+    pub(super) pending_rows: Option<(usize, usize)>,
     elements: usize,
     cube_len: usize,
     width: usize,
@@ -201,6 +203,7 @@ impl<'a, A: Axes + ?Sized> Region<'a, A> {
         Self {
             axes,
             plane_index: 0,
+            pending_rows: None,
             elements: 1,
             cube_len: 1,
             width: 0,
@@ -342,7 +345,7 @@ impl<'a, A: Axes + ?Sized> Region<'a, A> {
 
     #[inline]
     pub fn decode(
-        &self,
+        mut self,
         encoding: crate::codec_adapter::Encoding,
         data: &[u8],
         scratch: &mut [u8],
@@ -358,7 +361,7 @@ impl<'a, A: Axes + ?Sized> Region<'a, A> {
             // this path. Skip both the decompressor and the row filter.
             encoding.fill_nan(scratch)?;
             if self.planes != 0 {
-                copy(self, scratch);
+                copy(&self, scratch);
             }
             return Ok(0);
         }
@@ -368,6 +371,13 @@ impl<'a, A: Axes + ?Sized> Region<'a, A> {
             return Err(ERROR_DEFLATED_SIZE_MISMATCH);
         }
         if self.planes != 0 {
+            if encoding.can_reconstruct() {
+                self.pending_rows = self.complete_rows();
+            }
+            if self.pending_rows.is_some() {
+                copy(&self, scratch);
+                return Ok(consumed);
+            }
             // Delta and XOR chains cross plane boundaries. Keep the row
             // prefix through the last selection, including skipped planes.
             let (last_plane, _) = self.plane_start(self.planes - 1);
@@ -387,7 +397,7 @@ impl<'a, A: Axes + ?Sized> Region<'a, A> {
                 col..col + self.columns
             };
             chunk.filter::<true>(self.width, end, columns);
-            copy(self, scratch);
+            copy(&self, scratch);
         }
         Ok(consumed)
     }

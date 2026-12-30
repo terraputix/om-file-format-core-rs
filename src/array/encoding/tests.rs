@@ -169,3 +169,91 @@ fn quantized_deltas_match_separate_passes_in_a_padded_cube() {
         }
     }
 }
+
+fn check_reconstruction<T: crate::array::Element>(codec: OmCompression_t, scale: f32, offset: f32) {
+    use crate::array::{element::Samples, Axis, Boundary};
+    let samples = Samples::new(T::ARRAY_TYPE, codec, scale, offset).unwrap();
+    let encoding = samples.encoding();
+    let len = 160 * usize::from(encoding.width());
+    let mut scratch = Scratch::new(len).unwrap();
+    let raw = scratch.as_mut_slice();
+    for (i, v) in raw.iter_mut().enumerate() {
+        *v = (i as u8).wrapping_mul(151);
+    }
+    // Missing integers, signed extrema and noncanonical floating NaNs.
+    raw[..16].fill(0xff);
+    raw[16..24].fill(0);
+    for chunk in raw[24..40].chunks_mut(usize::from(encoding.width())) {
+        chunk.fill(0xff);
+        if cfg!(target_endian = "little") {
+            *chunk.last_mut().unwrap() = 0x7f;
+        } else {
+            chunk[0] = 0x7f;
+        }
+    }
+    let mut wire = [0; 2048];
+    let mut chunk = encoding.chunk(raw).unwrap();
+    chunk.filter::<false>(32, 160, 0..32);
+    let used = chunk.encode(&mut wire).unwrap();
+    let residuals = raw.to_vec();
+
+    for (planes, rows, cols) in [(1, 5, 32), (1, 4, 32), (1, 5, 31), (5, 1, 32)] {
+        let axis = |n, count| Axis {
+            dimension: n,
+            chunk: n,
+            count,
+            offset: n - count,
+            cube_offset: 1,
+            cube_dimension: count + 3,
+        };
+        let axes = [axis(planes, planes), axis(5 / planes, rows), axis(32, cols)];
+        let region = || Region::read(&axes[..], 0, false);
+        let mut expected = vec![0xabu8; region().cube_len() * size_of::<T>()];
+        let mut dst = Scratch::new(expected.len()).unwrap();
+        let mut reference = Scratch::new(len).unwrap();
+        reference.as_mut_slice().copy_from_slice(&residuals);
+        encoding
+            .chunk(reference.as_mut_slice())
+            .unwrap()
+            .filter::<true>(32, 160, 0..32);
+        let restore = |r: &Region<'_, [Axis]>, src: &[u8], dst: &mut [u8]| {
+            // SAFETY: disjoint aligned words and padded cube of the selected type.
+            unsafe { encoding.decode_runs(r, scale, offset, src.as_ptr(), dst.as_mut_ptr()) }
+        };
+        dst.as_mut_slice().fill(0xab);
+        restore(&region(), reference.as_mut_slice(), dst.as_mut_slice());
+        expected.copy_from_slice(dst.as_mut_slice());
+        dst.as_mut_slice().fill(0xab);
+        let n = region()
+            .decode(encoding, &wire[..used], raw, Boundary::Exact, |r, src| {
+                assert_eq!(
+                    r.pending_rows.is_some(),
+                    planes == 1 && rows == 5 && cols == 32
+                );
+                restore(r, src, dst.as_mut_slice());
+            })
+            .unwrap();
+        assert_eq!(used, n);
+        assert_eq!(dst.as_mut_slice(), expected);
+        if planes == 1 && rows == 5 && cols == 32 {
+            assert_eq!(raw, residuals);
+        }
+        assert!(region()
+            .decode(
+                encoding,
+                &wire[..used + 1],
+                raw,
+                Boundary::Exact,
+                |_, _| panic!()
+            )
+            .is_err());
+    }
+}
+
+#[test]
+fn reconstruct_and_rescale_preserves_padded_and_clipped_cubes() {
+    use OmCompression_t::*;
+    check_reconstruction::<f32>(COMPRESSION_PFOR_DELTA2D_INT16, 1., 0.);
+    check_reconstruction::<f32>(COMPRESSION_PFOR_DELTA2D_INT16, 20., -2.);
+    check_reconstruction::<f32>(COMPRESSION_PFOR_DELTA2D, 10., 0.5);
+}
