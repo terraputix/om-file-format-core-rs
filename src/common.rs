@@ -178,13 +178,23 @@ fn copy_int16_to_float_impl(
         }
         return;
     }
-    for (s, d) in src.iter().zip(dst.iter_mut()) {
-        let val = *s;
-        d.store(if val == i16::MAX {
-            f32::NAN
-        } else {
-            val as f32 / scale_factor - add_offset
-        });
+    #[inline(always)]
+    fn scaled(src: &[i16], dst: &mut [impl Store<f32>], scale_factor: f32, add_offset: f32) {
+        for (s, d) in src.iter().zip(dst.iter_mut()) {
+            let val = *s;
+            d.store(if val == i16::MAX {
+                f32::NAN
+            } else {
+                val as f32 / scale_factor - add_offset
+            });
+        }
+    }
+    // Spatial chunks commonly have 32 columns. A fixed trip count lets LLVM
+    // vectorize an entire row without a scalar remainder.
+    if src.len() == 32 && dst.len() == 32 {
+        scaled(&src[..32], &mut dst[..32], scale_factor, add_offset);
+    } else {
+        scaled(src, dst, scale_factor, add_offset);
     }
 }
 

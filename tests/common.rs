@@ -142,3 +142,24 @@ fn int16_quantization_preserves_generated_nans_as_missing() {
     om_common_copy_float_to_int16(&[f32::INFINITY, 1.], &mut encoded[..2], 0., 0.);
     assert_eq!(encoded[..2], [i16::MAX, 0]);
 }
+
+#[test]
+fn scaled_int16_rows_preserve_rounding_and_missing_values() {
+    let input: Vec<_> = (i16::MIN..=i16::MAX).collect();
+    for (scale, offset) in [(20.0, 0.0), (10.0, -0.5), (1.0, 3.25)] {
+        for row in input.as_chunks::<32>().0 {
+            let mut out = [42.; 34];
+            om_common_copy_int16_to_float(row, &mut out[1..33], scale, offset);
+            assert_eq!(out[0], 42.);
+            assert_eq!(out[33], 42.);
+            for (&v, &actual) in row.iter().zip(&out[1..]) {
+                let expected = if v == i16::MAX {
+                    f32::NAN
+                } else {
+                    v as f32 / scale - offset
+                };
+                assert_eq!(actual.to_bits(), expected.to_bits());
+            }
+        }
+    }
+}
