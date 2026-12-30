@@ -1,5 +1,5 @@
 use super::*;
-use crate::array::Scratch;
+use crate::array::{Region, Scratch};
 
 #[test]
 fn quantized_rows_use_matching_types_and_initialize_output() {
@@ -32,14 +32,14 @@ fn quantized_rows_use_matching_types_and_initialize_output() {
         // words and a separate output initialized by decode_runs.
         let actual = unsafe {
             encoding.encode_runs(
-                &region,
+                region.values(),
                 2.,
                 3.,
                 source.as_ptr().cast(),
                 scratch.as_mut_ptr().cast(),
             );
             encoding.decode_runs(
-                &region,
+                region.values(),
                 2.,
                 3.,
                 scratch.as_ptr().cast(),
@@ -85,14 +85,14 @@ fn quantized_rows_use_matching_types_and_initialize_output() {
     // SAFETY: all spans have three aligned, disjoint eight-byte elements.
     let actual = unsafe {
         encoding.encode_runs(
-            &region,
+            region.values(),
             2.,
             3.,
             source.as_ptr().cast(),
             scratch.as_mut_ptr().cast(),
         );
         encoding.decode_runs(
-            &region,
+            region.values(),
             2.,
             3.,
             scratch.as_ptr().cast(),
@@ -155,7 +155,7 @@ fn quantized_deltas_match_separate_passes_in_a_padded_cube() {
                 cube: &[160],
             };
             let line = Region::write(&flat, None, 0, 0, None).unwrap();
-            assert!(!samples.store(&line, &packed, reference.as_mut_slice()));
+            samples.store(line.values(), &packed, reference.as_mut_slice());
             let mut chunk = encoding.chunk(reference.as_mut_slice()).unwrap();
             chunk.filter::<false>(32, 160, 0..32);
             let n = chunk.encode(&mut expected).unwrap();
@@ -216,20 +216,21 @@ fn check_reconstruction<T: crate::array::Element>(codec: OmCompression_t, scale:
             .chunk(reference.as_mut_slice())
             .unwrap()
             .filter::<true>(32, 160, 0..32);
-        let restore = |r: &Region<'_, [Axis]>, src: &[u8], dst: &mut [u8]| {
+        let restore = |r: Transfer<'_, [Axis]>, src: &[u8], dst: &mut [u8]| {
             // SAFETY: disjoint aligned words and padded cube of the selected type.
             unsafe { encoding.decode_runs(r, scale, offset, src.as_ptr(), dst.as_mut_ptr()) }
         };
         dst.as_mut_slice().fill(0xab);
-        restore(&region(), reference.as_mut_slice(), dst.as_mut_slice());
+        restore(
+            region().values(),
+            reference.as_mut_slice(),
+            dst.as_mut_slice(),
+        );
         expected.copy_from_slice(dst.as_mut_slice());
         dst.as_mut_slice().fill(0xab);
         let n = region()
             .decode(encoding, &wire[..used], raw, Boundary::Exact, |r, src| {
-                assert_eq!(
-                    r.pending_rows.is_some(),
-                    planes == 1 && rows == 5 && cols == 32
-                );
+                assert_eq!(r.deltas.is_some(), planes == 1 && rows == 5 && cols == 32);
                 restore(r, src, dst.as_mut_slice());
             })
             .unwrap();
@@ -256,4 +257,38 @@ fn reconstruct_and_rescale_preserves_padded_and_clipped_cubes() {
     check_reconstruction::<f32>(COMPRESSION_PFOR_DELTA2D_INT16, 1., 0.);
     check_reconstruction::<f32>(COMPRESSION_PFOR_DELTA2D_INT16, 20., -2.);
     check_reconstruction::<f32>(COMPRESSION_PFOR_DELTA2D, 10., 0.5);
+}
+
+#[test]
+fn empty_complete_rows_contain_values_even_when_fusion_is_available() {
+    use crate::array::{element::Samples, Axis, Boundary};
+    let axis = |n| Axis {
+        dimension: n,
+        chunk: n,
+        count: n,
+        cube_dimension: n,
+        offset: 0,
+        cube_offset: 0,
+    };
+    let axes = [axis(2), axis(32)];
+    let region = Region::read(&axes[..], 0, false);
+    for codec in [
+        OmCompression_t::COMPRESSION_PFOR_DELTA2D_INT16,
+        OmCompression_t::COMPRESSION_PFOR_DELTA2D,
+    ] {
+        let samples = Samples::new(OmDataType_t::DATA_TYPE_FLOAT_ARRAY, codec, 20., 0.).unwrap();
+        let mut scratch = Scratch::new(64 * 4).unwrap();
+        let mut output = [0.; 64];
+        let consumed = region
+            .decode(
+                samples.encoding(),
+                &[],
+                scratch.as_mut_slice(),
+                Boundary::Exact,
+                |transfer, src| samples.restore(transfer, src, &mut output),
+            )
+            .unwrap();
+        assert_eq!(consumed, 0);
+        assert!(output.into_iter().all(f32::is_nan));
+    }
 }
