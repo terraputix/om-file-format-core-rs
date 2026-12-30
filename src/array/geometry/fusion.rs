@@ -31,11 +31,17 @@ impl<A: Axes + ?Sized> Region<'_, A> {
         add: impl Copy + Fn(T, T) -> T,
         convert: impl Copy + Fn(&[T], &mut [MaybeUninit<D>]),
     ) {
-        let split = self.columns / LANES * LANES;
-        self.restore_strips::<LANES, _, _>(0..split, src, dst, add, convert);
-        self.restore_strips::<TAIL, _, _>(split..self.columns, src, dst, add, convert);
+        common::with_conversion_features(
+            #[inline(always)]
+            || {
+                let split = self.columns / LANES * LANES;
+                self.restore_strips::<LANES, _, _>(0..split, src, dst, add, convert);
+                self.restore_strips::<TAIL, _, _>(split..self.columns, src, dst, add, convert);
+            },
+        );
     }
 
+    #[inline(always)]
     fn restore_strips<const N: usize, T: Copy + Default, D>(
         &self,
         columns: core::ops::Range<usize>,
@@ -48,41 +54,37 @@ impl<A: Axes + ?Sized> Region<'_, A> {
             return;
         }
         let width = self.width;
-        let offset = self.chunk_start % width;
-        common::with_conversion_features(
-            #[inline(always)]
-            || {
-                for col in columns.step_by(N) {
-                    // Anchor the final strip at the right edge. Overlap is safe
-                    // because each column is restored from immutable deltas.
-                    let col = col.min(self.columns - N);
-                    let mut prior = [T::default(); N];
-                    let mut cursor = 0;
-                    for plane in 0..self.planes {
-                        let (chunk, cube) = self.plane_start(plane);
-                        let first = chunk - offset;
-                        let limit = first + self.rows * width;
-                        let accumulate = |mut prior: [T; N], row: &[T]| {
-                            let strip = &row[offset + col..offset + col + N];
-                            for i in 0..N {
-                                prior[i] = add(prior[i], strip[i]);
-                            }
-                            prior
-                        };
-                        // Advance the predictor through skipped rows and planes.
-                        for row in src[cursor..first].chunks_exact(width) {
-                            prior = accumulate(prior, row);
-                        }
-                        let output = dst[cube + col..].chunks_mut(self.cube_width);
-                        for (row, out) in src[first..limit].chunks_exact(width).zip(output) {
-                            prior = accumulate(prior, row);
-                            convert(&prior, &mut out[..N]);
-                        }
-                        cursor = limit;
+        let offset = self.column_start();
+        for col in columns.step_by(N) {
+            // Anchor the final strip at the right edge. Overlap is safe
+            // because each column is restored from immutable deltas.
+            let col = col.min(self.columns - N);
+            let mut prior = [T::default(); N];
+            let mut cursor = 0;
+            for plane in 0..self.planes {
+                let (chunk, cube) = self.plane_start(plane);
+                let first = chunk - offset;
+                let limit = first + self.rows * width;
+                let accumulate = |mut prior: [T; N], row: &[T]| {
+                    let strip = &row[offset + col..offset + col + N];
+                    for i in 0..N {
+                        prior[i] = add(prior[i], strip[i]);
                     }
+                    prior
+                };
+                // Advance the predictor through skipped rows and planes.
+                for row in src[cursor..first].chunks(width) {
+                    prior = accumulate(prior, row);
                 }
-            },
-        );
+                let mut output = dst[cube + col..].chunks_mut(self.cube_width);
+                for row in src[first..limit].chunks(width) {
+                    let out = output.next().unwrap();
+                    prior = accumulate(prior, row);
+                    convert(&prior, &mut out[..N]);
+                }
+                cursor = limit;
+            }
+        }
     }
 
     pub(in crate::array) fn quantize<T: Copy + Default>(

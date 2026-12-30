@@ -272,6 +272,15 @@ impl<'a, A: Axes + ?Sized> Region<'a, A> {
         }
     }
 
+    #[inline]
+    fn column_start(&self) -> usize {
+        if self.columns == self.width {
+            0
+        } else {
+            self.chunk_start % self.width
+        }
+    }
+
     fn contiguous(&self) -> bool {
         self.columns == self.width && self.columns == self.cube_width
     }
@@ -286,7 +295,16 @@ impl<'a, A: Axes + ?Sized> Region<'a, A> {
 
     // The two inner axes already determined the plane strides. Only
     // decompose coordinates when more than one outer axis remains.
-    fn plane_start(&self, mut plane: usize) -> (usize, usize) {
+    #[inline]
+    fn plane_start(&self, plane: usize) -> (usize, usize) {
+        if plane == 0 {
+            (self.chunk_start, self.cube_start)
+        } else {
+            self.outer_plane(plane)
+        }
+    }
+
+    fn outer_plane(&self, mut plane: usize) -> (usize, usize) {
         let (mut src, mut dst) = (self.chunk_start, self.cube_start);
         let (mut chunk_stride, mut cube_stride) = self.plane_stride;
         let mut remaining = self.plane_index;
@@ -384,11 +402,7 @@ impl<'a, A: Axes + ?Sized> Region<'a, A> {
             // Delta and XOR chains cross plane boundaries. Keep the row
             // prefix through the last selection, including skipped planes.
             let (last_plane, _) = self.plane_start(self.planes - 1);
-            let col = if self.columns == self.width {
-                0
-            } else {
-                self.chunk_start % self.width
-            };
+            let col = self.column_start();
             let end = last_plane - col + self.rows * self.width;
             // A dense selection can take several passes where one full strip
             // suffices. Only the requested columns are copied out of scratch.
