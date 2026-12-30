@@ -179,6 +179,21 @@ impl Axis {
     }
 }
 
+/// A complete strip of deltas can be transferred directly to or from the cube.
+#[derive(Clone, Copy)]
+pub(super) struct Rows {
+    pub start: usize,
+    pub stride: usize,
+}
+
+pub(super) const ROW_WIDTH: usize = 32;
+
+/// Scratch contains ordinary samples unless the conversion handles row deltas.
+pub(crate) struct Transfer<'a, A: Axes + ?Sized> {
+    pub(super) region: &'a Region<'a, A>,
+    pub(super) deltas: Option<Rows>,
+}
+
 /// Map selected runs of a clipped chunk to the caller's row-major cube.
 /// All positions are in elements. Only the final row slices need byte offsets.
 pub(crate) struct Region<'a, A: Axes + ?Sized> {
@@ -257,6 +272,31 @@ impl<'a, A: Axes + ?Sized> Region<'a, A> {
         region
     }
 
+    pub(super) fn values(&self) -> Transfer<'_, A> {
+        Transfer {
+            region: self,
+            deltas: None,
+        }
+    }
+
+    fn transfer(&self, encoding: super::Encoding) -> Transfer<'_, A> {
+        use super::Encoding::{Quantized16, Quantized32};
+        let complete = matches!(encoding, Quantized16 | Quantized32)
+            && self.planes == 1
+            && self.rows > 1
+            && self.width == ROW_WIDTH
+            && self.columns == self.width
+            && self.chunk_start == 0
+            && self.elements == self.rows * self.width;
+        Transfer {
+            region: self,
+            deltas: complete.then_some(Rows {
+                start: self.cube_start,
+                stride: self.cube_width,
+            }),
+        }
+    }
+
     pub fn cube_len(&self) -> usize {
         self.cube_len
     }
@@ -315,15 +355,19 @@ impl<'a, A: Axes + ?Sized> Region<'a, A> {
         encoding: crate::codec_adapter::Encoding,
         scratch: &mut [u8],
         output: &mut [u8],
-        copy: impl FnOnce(&Self, &mut [u8]),
+        copy: impl FnOnce(Transfer<'_, A>, &mut [u8]),
     ) -> Result<usize, Error> {
         let word = usize::from(encoding.width());
         let scratch = scratch
             .get_mut(..self.elements * word)
             .ok_or(ERROR_INVALID_PARAMETER)?;
-        copy(self, scratch);
+        let transfer = self.transfer(encoding);
+        let filter = transfer.deltas.is_none();
+        copy(transfer, scratch);
         let mut chunk = encoding.chunk(scratch)?;
-        chunk.filter::<false>(self.width, self.elements, 0..self.width);
+        if filter {
+            chunk.filter::<false>(self.width, self.elements, 0..self.width);
+        }
         chunk.encode(output)
     }
 
@@ -334,12 +378,12 @@ impl<'a, A: Axes + ?Sized> Region<'a, A> {
         data: &[u8],
         scratch: &mut [u8],
         boundary: Boundary,
-        copy: impl FnOnce(&Self, Option<&[u8]>),
+        copy: impl FnOnce(Transfer<'_, A>, Option<&[u8]>),
     ) -> Result<usize, Error> {
         if data.is_empty() {
             // The batch has already been validated as floating point.
             if self.planes != 0 {
-                copy(self, None);
+                copy(self.values(), None);
             }
             return Ok(0);
         }
@@ -353,6 +397,11 @@ impl<'a, A: Axes + ?Sized> Region<'a, A> {
             return Err(ERROR_DEFLATED_SIZE_MISMATCH);
         }
         if self.planes != 0 {
+            let transfer = self.transfer(encoding);
+            if transfer.deltas.is_some() {
+                copy(transfer, Some(scratch));
+                return Ok(consumed);
+            }
             // Delta and XOR chains cross plane boundaries. Keep the row
             // prefix through the last selection, including skipped planes.
             let (last_plane, _) = self.plane_start(self.planes - 1);
@@ -372,7 +421,7 @@ impl<'a, A: Axes + ?Sized> Region<'a, A> {
                 col..col + self.columns
             };
             chunk.filter::<true>(self.width, end, columns);
-            copy(self, Some(scratch));
+            copy(transfer, Some(scratch));
         }
         Ok(consumed)
     }
