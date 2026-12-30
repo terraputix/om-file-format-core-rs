@@ -150,7 +150,7 @@ impl Samples {
         region: &Region<impl Axes + ?Sized>,
         src: &[T],
         dst: &mut [u8],
-    ) {
+    ) -> bool {
         self.check_chunk(region, src, dst);
         // SAFETY: the sealed input type matches the encoding. Both disjoint
         // spans cover the complete cube and aligned scratch rectangle.

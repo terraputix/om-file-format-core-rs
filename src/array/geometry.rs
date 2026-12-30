@@ -257,6 +257,17 @@ impl<'a, A: Axes + ?Sized> Region<'a, A> {
         region
     }
 
+    // A single full plane maps to equally spaced rows in the caller's cube.
+    pub(super) fn complete_rows(&self) -> Option<(usize, usize)> {
+        (self.planes == 1
+            && self.rows > 1
+            && self.width == 32
+            && self.columns == self.width
+            && self.chunk_start == 0
+            && self.elements == self.rows * self.width)
+            .then_some((self.cube_start, self.cube_width))
+    }
+
     pub fn cube_len(&self) -> usize {
         self.cube_len
     }
@@ -315,15 +326,17 @@ impl<'a, A: Axes + ?Sized> Region<'a, A> {
         encoding: crate::codec_adapter::Encoding,
         scratch: &mut [u8],
         output: &mut [u8],
-        copy: impl FnOnce(&Self, &mut [u8]),
+        copy: impl FnOnce(&Self, &mut [u8]) -> bool,
     ) -> Result<usize, Error> {
         let word = usize::from(encoding.width());
         let scratch = scratch
             .get_mut(..self.elements * word)
             .ok_or(ERROR_INVALID_PARAMETER)?;
-        copy(self, scratch);
+        let filtered = copy(self, scratch);
         let mut chunk = encoding.chunk(scratch)?;
-        chunk.filter::<false>(self.width, self.elements, 0..self.width);
+        if !filtered {
+            chunk.filter::<false>(self.width, self.elements, 0..self.width);
+        }
         chunk.encode(output)
     }
 

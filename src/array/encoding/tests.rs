@@ -104,3 +104,68 @@ fn quantized_rows_use_matching_types_and_initialize_output() {
     assert_eq!(actual[..2], source[..2]);
     assert!(actual[2].is_nan());
 }
+
+#[test]
+fn quantized_deltas_match_separate_passes_in_a_padded_cube() {
+    use crate::array::{element::Samples, Source};
+    let source = Source {
+        dimensions: &[5, 32],
+        chunks: &[5, 32],
+        cube: &[7, 39],
+    };
+    let region = Region::write(&source, Some(&[1, 3]), 0, 0, None).unwrap();
+    let values = [
+        f32::NAN,
+        -0.0,
+        0.25,
+        -0.25,
+        -16384.,
+        16384.,
+        f32::MIN,
+        f32::MAX,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+    ];
+    let input: Vec<_> = (0..7 * 39).map(|i| values[i % values.len()]).collect();
+    for codec in [
+        OmCompression_t::COMPRESSION_PFOR_DELTA2D_INT16,
+        OmCompression_t::COMPRESSION_PFOR_DELTA2D,
+    ] {
+        for (scale, offset) in [(2., 0.), (20., -1.5), (0., 0.)] {
+            let samples =
+                Samples::new(OmDataType_t::DATA_TYPE_FLOAT_ARRAY, codec, scale, offset).unwrap();
+            let encoding = samples.encoding();
+            let len = region.elements() * usize::from(encoding.width());
+            let mut reference = Scratch::new(len).unwrap();
+            let mut fused = Scratch::new(len).unwrap();
+            let mut expected = [0; 1024];
+            let mut actual = [0; 1024];
+            let packed: Vec<_> = input
+                .as_chunks::<39>()
+                .0
+                .iter()
+                .skip(1)
+                .take(5)
+                .flat_map(|row| row[3..35].iter().copied())
+                .collect();
+            // A flat input takes the ordinary conversion path.
+            let flat = Source {
+                dimensions: &[160],
+                chunks: &[160],
+                cube: &[160],
+            };
+            let line = Region::write(&flat, None, 0, 0, None).unwrap();
+            assert!(!samples.store(&line, &packed, reference.as_mut_slice()));
+            let mut chunk = encoding.chunk(reference.as_mut_slice()).unwrap();
+            chunk.filter::<false>(32, 160, 0..32);
+            let n = chunk.encode(&mut expected).unwrap();
+            let m = region
+                .encode(encoding, fused.as_mut_slice(), &mut actual, |r, d| {
+                    samples.store(r, &input, d)
+                })
+                .unwrap();
+            assert_eq!(fused.as_mut_slice(), reference.as_mut_slice());
+            assert_eq!(&actual[..m], &expected[..n]);
+        }
+    }
+}

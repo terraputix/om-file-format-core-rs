@@ -89,6 +89,7 @@ impl Encoding {
         })
     }
 
+    /// Return true when the scratch already contains row differences.
     /// # Safety
     /// Provide the complete initialized source cube and disjoint initialized
     /// scratch rectangle, aligned for the selected array and word types.
@@ -101,9 +102,33 @@ impl Encoding {
         offset: f32,
         src: *const u8,
         dst: *mut u8,
-    ) {
+    ) -> bool {
         // SAFETY: each pair uses the source and scratch types selected above.
         unsafe {
+            // Quantize directly into differences where a whole predictor row
+            // fits in a fixed-size buffer. The return value skips the row filter.
+            if let Some((start, stride)) = region.complete_rows() {
+                macro_rules! fused {
+                    ($word:ty,$convert:ident) => {{
+                        let input = slice::from_raw_parts(src.cast::<f32>(), region.cube_len());
+                        let output =
+                            slice::from_raw_parts_mut(dst.cast::<$word>(), region.elements());
+                        delta_rows(
+                            &input[start..],
+                            output,
+                            stride,
+                            |a, b| common::$convert(a, b, scale, offset),
+                            <$word>::wrapping_sub,
+                        );
+                        return true;
+                    }};
+                }
+                match self {
+                    Self::Quantized16 => fused!(i16, copy_float_to_int16_impl),
+                    Self::Quantized32 => fused!(i32, copy_float_to_int32_impl),
+                    _ => {}
+                }
+            }
             match self {
                 Self::Quantized16 => {
                     let kernel = conversion::om_common_copy_float_to_int16(scale, offset);
@@ -129,6 +154,7 @@ impl Encoding {
                 ),
             }
         }
+        false
     }
 
     /// # Safety
@@ -172,6 +198,30 @@ impl Encoding {
             }
         }
     }
+}
+
+fn delta_rows<T: Copy + Default>(
+    src: &[f32],
+    dst: &mut [T],
+    stride: usize,
+    convert: impl Fn(&[f32; 32], &mut [T; 32]),
+    sub: impl Fn(T, T) -> T,
+) {
+    common::with_conversion_features(
+        #[inline(always)]
+        || {
+            // A zero predictor leaves the first quantized row unchanged.
+            let mut previous = [T::default(); 32];
+            for (row, deltas) in src.chunks(stride).zip(dst.as_chunks_mut::<32>().0) {
+                let mut current = [T::default(); 32];
+                convert(row.first_chunk().unwrap(), &mut current);
+                for i in 0..32 {
+                    deltas[i] = sub(current[i], previous[i]);
+                }
+                previous = current;
+            }
+        },
+    );
 }
 
 // SAFETY: the caller supplies disjoint aligned spans for the complete
