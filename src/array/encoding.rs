@@ -158,7 +158,17 @@ impl Encoding {
     }
 
     pub(super) fn can_reconstruct(self) -> bool {
-        matches!(self, Self::Quantized16 | Self::Quantized32)
+        matches!(
+            self,
+            Self::Quantized16
+                | Self::Quantized32
+                | Self::Short(_)
+                | Self::Byte(_)
+                | Self::Int(_)
+                | Self::Long(_)
+                | Self::Fpx32
+                | Self::Fpx64
+        )
     }
 
     /// # Safety
@@ -201,6 +211,12 @@ impl Encoding {
                     Self::Quantized32 => restore!(i32, f32, i32::wrapping_add, |a, b| {
                         common::copy_int32_to_float_impl(a, b, scale, offset)
                     }),
+                    Self::Fpx32 => restore!(u32, u32, |a, b| a ^ b, store_row),
+                    Self::Fpx64 => restore!(u64, u64, |a, b| a ^ b, store_row),
+                    Self::Byte(_) => restore!(u8, u8, u8::wrapping_add, store_row),
+                    Self::Short(_) => restore!(u16, u16, u16::wrapping_add, store_row),
+                    Self::Int(_) => restore!(u32, u32, u32::wrapping_add, store_row),
+                    Self::Long(_) => restore!(u64, u64, u64::wrapping_add, store_row),
                     _ => unreachable!(),
                 };
             }
@@ -229,6 +245,13 @@ impl Encoding {
                 ),
             }
         }
+    }
+}
+
+#[inline(always)]
+fn store_row<T: Copy>(src: &[T; 32], dst: &mut [MaybeUninit<T>; 32]) {
+    for (out, &v) in dst.iter_mut().zip(src) {
+        out.write(v);
     }
 }
 

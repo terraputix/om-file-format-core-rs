@@ -257,3 +257,14 @@ fn reconstruct_and_rescale_preserves_padded_and_clipped_cubes() {
     check_reconstruction::<f32>(COMPRESSION_PFOR_DELTA2D_INT16, 20., -2.);
     check_reconstruction::<f32>(COMPRESSION_PFOR_DELTA2D, 10., 0.5);
 }
+
+#[test]
+fn reconstruct_and_copy_preserves_float_bits_and_wrapping_words() {
+    use OmCompression_t::*;
+    check_reconstruction::<f32>(COMPRESSION_FPX_XOR2D, 1., 0.);
+    check_reconstruction::<f64>(COMPRESSION_FPX_XOR2D, 1., 0.);
+    check_reconstruction::<u8>(COMPRESSION_PFOR_DELTA2D, 1., 0.);
+    check_reconstruction::<i16>(COMPRESSION_PFOR_DELTA2D, 1., 0.);
+    check_reconstruction::<u32>(COMPRESSION_PFOR_DELTA2D, 1., 0.);
+    check_reconstruction::<i64>(COMPRESSION_PFOR_DELTA2D, 1., 0.);
+}
